@@ -84,6 +84,32 @@ def test_sync_point_bar_is_a_playback_index(tmp_path):
     assert [round(b["start"], 4) for b in song["bars"]] == [0.0, 2.0, 4.0, 10.0, 12.0]
 
 
+def test_mid_bar_sync_point_holds_at_its_position(tmp_path):
+    # Guitar Pro's hand-placed points sit mid-bar. One at 0.75 of playback
+    # bar 1 (beat 4) at 10s, 60 BPM: beat 4 of bar 1 is at 10s, so bar 1's
+    # first three beats run at the tempo before it (120 from bar 0's point)
+    # and the bar starts at 2s; bar 2 starts one 60-BPM beat after 10s.
+    # Until 2026-12-05 the point was taken as bar 1's start (all at 10s).
+    bars = [four_quarters(28), four_quarters(33), four_quarters(38)]
+    song = parse_song(build_gp(tmp_path / "t.gp", bars,
+                               sync_points=[(0, 0, 120), (1, 10 * 44100, 60, 0.75)]))
+    starts = [n["start"] for n in song["notes"]]
+    assert starts[4:8] == [2.0, 2.5, 3.0, 10.0]
+    assert starts[8] == 11.0
+    assert song["initial_tempo_bpm"] == 120
+
+
+def test_initial_tempo_skips_a_lead_in_sync_point(tmp_path):
+    # A slow point at 0.75 of a silent count-in bar must not become the
+    # song's tempo: the tempo in force at the first note does.
+    bars = [[("Quarter", None)] * 4, four_quarters(33)]
+    song = parse_song(build_gp(tmp_path / "t.gp", bars,
+                               sync_points=[(0, 0, 100, 0), (0, 44100, 45, 0.75),
+                                            (1, 2 * 44100, 80)]))
+    assert song["initial_tempo_bpm"] == 80
+    assert song["notes"][0]["start"] == 2.0
+
+
 def test_synth_bass_is_used_when_it_is_the_only_bass(tmp_path):
     song = parse_song(build_gp(tmp_path / "t.gp", [four_quarters(28)], track_type="synthBass",
                                track_name="Keys"))

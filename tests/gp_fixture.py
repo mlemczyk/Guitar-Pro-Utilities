@@ -15,7 +15,8 @@ def build_gp(path: Path, bars, *, tempo=120, title="Test Song", artist="Test Art
 
     `masterbar_extra` maps a bar index to raw XML inserted into that
     MasterBar (e.g. '<Repeat start="true" end="false" count="0"/>').
-    `sync_points` is a list of (playback_bar, frame_offset, modified_tempo)."""
+    `sync_points` is a list of (playback_bar, frame_offset, modified_tempo[,
+    position]), position being the point's fraction of the bar (default 0)."""
     masterbar_extra = masterbar_extra or {}
     rhythms, beats, notes, voices, bar_xml, masterbars = {}, [], [], [], [], []
 
@@ -41,9 +42,10 @@ def build_gp(path: Path, bars, *, tempo=120, title="Test Song", artist="Test Art
                           f'{masterbar_extra.get(b, "")}</MasterBar>')
 
     automations = [f"<Automation><Type>Tempo</Type><Bar>0</Bar><Value>{tempo} 2</Value></Automation>"]
-    for bar_idx, frame_offset, mtempo in sync_points:
+    for bar_idx, frame_offset, mtempo, *position in sync_points:
+        pos_xml = f"<Position>{position[0]}</Position>" if position else ""
         automations.append(
-            f"<Automation><Type>SyncPoint</Type><Bar>{bar_idx}</Bar><Value>"
+            f"<Automation><Type>SyncPoint</Type><Bar>{bar_idx}</Bar>{pos_xml}<Value>"
             f"<FrameOffset>{frame_offset}</FrameOffset><ModifiedTempo>{mtempo}</ModifiedTempo>"
             f"</Value></Automation>")
     rhythm_xml = "".join(f'<Rhythm id="{rid}"><NoteValue>{value}</NoteValue></Rhythm>'

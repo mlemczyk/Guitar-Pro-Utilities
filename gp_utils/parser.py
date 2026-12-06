@@ -46,6 +46,7 @@ Known simplifications (fine for batch note/rhythm analysis, not intended as a
 publishing-grade transcription tool):
   - Tempo automations are treated as step changes at a MasterBar's start,
     ignoring any sub-bar Position fraction or "Linear" (gradual) ramps.
+    (Audio SyncPoints DO honour their sub-bar Position: see parse_song().)
   - Only voice slot 0 of a bar is read. A second notated voice (rare for
     bass) is silently dropped rather than merged.
   - Tuplets are honoured only if the Rhythm element has a child whose tag
@@ -411,7 +412,10 @@ def parse_song(gp_path: Path) -> dict:
     or outro would otherwise make a fast song look slow.
 
     `initial_tempo_bpm` is the song's tempo at bar 0 (120.0 if the GPIF has
-    no Tempo automation at all). It is only the *opening* tempo: tempo
+    no Tempo automation at all); in a synced tab, the sync tempo in effect
+    at the first note, so a hand-placed lead-in point (a count-in stretched
+    to 46 BPM) doesn't stand for the song. It is only the *opening* tempo:
+    tempo
     changes are already baked into each note's absolute "start"/"end", but
     there is no bar-by-bar tempo map in the result.
 
@@ -430,6 +434,15 @@ def parse_song(gp_path: Path) -> dict:
     118) and is re-anchored to each sync point's exact elapsed time, so a
     performance recorded along to the backing track lines up with the notes.
     Bars before the first sync point use the authored Tempo automation.
+
+    A sync point sits at <Bar> plus <Position>, a FRACTION OF THE BAR's
+    nominal (time-signature) length: Guitar Pro places hand-made points
+    mid-bar (Position 0.75 = beat 4 of a 4/4 bar). Its time holds at that
+    exact spot and its ModifiedTempo runs from there to the next point,
+    which is how Guitar Pro plays them (consecutive points agree to the
+    sample). Until 2026-12-05 the Position was ignored, so a lone point at
+    0.75 of a bar was taken as that bar's start (ZZ Top - Rough Boy's intro
+    landed 2.26s late) and a mid-bar point's tempo ran the whole bar.
 
     ⚠ DO NOT "FIX" THIS BY SUBTRACTING <BackingTrack><FramePadding>.
     There are two time bases and this function deliberately uses the
@@ -481,7 +494,7 @@ def parse_song(gp_path: Path) -> dict:
     bass_pos = track_order.index(track_id)
 
     tempo_events = []
-    sync_points = []  # (bar_idx, real_seconds, modified_tempo), see below
+    sync_points = []  # (bar_idx, bar_fraction, real_seconds, modified_tempo), see below
     automations = master_track.find("Automations")
     if automations is not None:
         for automation in automations.findall("Automation"):
@@ -509,43 +522,36 @@ def parse_song(gp_path: Path) -> dict:
                 # **<Bar> is an index into the expanded PLAYBACK order, not
                 # a MasterBar index** (see PITFALLS in the module docstring).
                 # The two coincide in a song with no repeats.
+                # <Position> is the point's place inside that bar, as a
+                # fraction of the bar's nominal length (absent = 0).
                 try:
                     playback_idx = int(automation.findtext("Bar") or "0")
+                    position = float(automation.findtext("Position") or "0")
                     frame_offset = float(automation.findtext("Value/FrameOffset"))
                     modified_tempo = float(automation.findtext("Value/ModifiedTempo"))
                 except (TypeError, ValueError):
                     continue
-                sync_points.append((playback_idx, frame_offset / 44100.0, modified_tempo))
+                sync_points.append((playback_idx, min(max(position, 0.0), 1.0),
+                                    frame_offset / 44100.0, modified_tempo))
     tempo_events.sort()
     if not tempo_events:
         tempo_events = [(0, 120.0)]
     sync_points.sort()
-    sync_seconds_by_playback_idx = {}
-    for playback_idx, real_sec, _mtempo in sync_points:
-        sync_seconds_by_playback_idx.setdefault(playback_idx, real_sec)
+    # Per playback bar, its anchors in order: [(bar_fraction, seconds, bpm)].
+    # Two points on the same spot: the first one's time, the last one's tempo.
+    anchors_by_playback_idx = {}
+    for playback_idx, frac, real_sec, mtempo in sync_points:
+        lst = anchors_by_playback_idx.setdefault(playback_idx, [])
+        if lst and lst[-1][0] == frac:
+            lst[-1] = (frac, lst[-1][1], mtempo)
+        else:
+            lst.append((frac, real_sec, mtempo))
 
     def bpm_for_masterbar(idx):
         bpm = tempo_events[0][1]
         for bar_idx, b in tempo_events:
             if bar_idx <= idx:
                 bpm = b
-            else:
-                break
-        return bpm
-
-    def bpm_for_playback_idx_synced(mb_idx, playback_idx):
-        """Same step-function idea as bpm_for_masterbar(), but sourced from
-        SyncPoint automations' real (ModifiedTempo) values instead of the
-        authored Tempo automation -- used from the first sync point
-        onward; bars before it still use bpm_for_masterbar()'s authored
-        tempo, since there's no real-audio correction to apply yet.
-
-        Takes both indices because the authored Tempo automation is keyed by
-        MasterBar while a sync point is keyed by playback position."""
-        bpm = bpm_for_masterbar(mb_idx)
-        for sync_idx, _real_sec, mtempo in sync_points:
-            if sync_idx <= playback_idx:
-                bpm = mtempo
             else:
                 break
         return bpm
@@ -572,36 +578,58 @@ def parse_song(gp_path: Path) -> dict:
     bars_out = []
     warnings = []
 
-    stale_syncs = sorted(i for i in sync_seconds_by_playback_idx if i >= len(playback_order))
+    stale_syncs = sorted(i for i in anchors_by_playback_idx if i >= len(playback_order))
     if stale_syncs:
         warnings.append(
             f"{len(stale_syncs)} sync point(s) point past the end of the expanded "
             f"playback order ({len(playback_order)} bars); ignored. This usually "
             f"means the repeat expansion produced too few bars.")
 
+    synced_bpm = None  # the last sync point's tempo, once one has passed
+    first_note_bpm = None
     for playback_idx, mb_idx in enumerate(playback_order):
         masterbar = masterbars[mb_idx]
-        if playback_idx in sync_seconds_by_playback_idx:
-            # Ground truth from the audio sync point: snap to the real
-            # elapsed time at this bar's start, correcting any drift
-            # accumulated since the previous sync point (or the song's
-            # start) rather than trusting the tempo-based accumulation
-            # alone. Keyed by position in the playback order, so a sync
-            # point authored against the second pass through a repeated
-            # span lands on that pass rather than rewinding the clock to
-            # the first one.
-            time_sec = sync_seconds_by_playback_idx[playback_idx]
-        bpm = (bpm_for_playback_idx_synced(mb_idx, playback_idx) if sync_points
-               else bpm_for_masterbar(mb_idx))
-        sec_per_quarter = 60.0 / bpm if bpm > 0 else 0.5
-
         time_text = masterbar.findtext("Time") or "4/4"
         try:
             num_s, den_s = time_text.split("/")
             ts_num, ts_den = float(num_s), float(den_s)
         except ValueError:
             ts_num, ts_den = 4.0, 4.0
-        fallback_bar_sec = ts_num * (4.0 / ts_den) * sec_per_quarter
+        bar_quarters = ts_num * (4.0 / ts_den)
+
+        # This bar's time map: segments (from_quarter, seconds_there, bpm),
+        # quarters counted from the bar's start. The first carries on from
+        # the previous bar at the tempo then in force; each audio sync point
+        # in the bar starts a new one at its exact time and real tempo,
+        # correcting any drift since the previous point. Sync points are
+        # keyed by position in the playback order, so one authored against
+        # the second pass through a repeated span lands on that pass.
+        carry_bpm = synced_bpm if synced_bpm is not None else bpm_for_masterbar(mb_idx)
+        segments = [(0.0, time_sec, carry_bpm)]
+        for frac, real_sec, mtempo in anchors_by_playback_idx.get(playback_idx, ()):
+            q = frac * bar_quarters
+            if q <= 0.0:
+                segments[0] = (0.0, real_sec, mtempo)
+            else:
+                segments.append((q, real_sec, mtempo))
+            synced_bpm = mtempo
+        time_sec = segments[0][1]
+
+        def segment_at(q, segments=segments):
+            seg = segments[0]
+            for cand in segments[1:]:
+                if cand[0] <= q + 1e-9:
+                    seg = cand
+                else:
+                    break
+            return seg
+
+        def at(q):
+            """Seconds at `q` quarters into this bar."""
+            q0, t0, b = segment_at(q)
+            return t0 + (q - q0) * (60.0 / b if b > 0 else 0.5)
+
+        fallback_bar_sec = at(bar_quarters) - time_sec
 
         def record_bar(start, end, count):
             bars_out.append({"index": mb_idx, "start": round(start, 4), "end": round(end, 4),
@@ -610,20 +638,20 @@ def parse_song(gp_path: Path) -> dict:
         bar_ids = [int(x) for x in (masterbar.findtext("Bars") or "").split()]
         bar_elem = bars_by_id.get(bar_ids[bass_pos]) if bass_pos < len(bar_ids) else None
         if bar_elem is None:
-            record_bar(time_sec, time_sec + fallback_bar_sec, 0)
-            time_sec += fallback_bar_sec
+            record_bar(time_sec, at(bar_quarters), 0)
+            time_sec = at(bar_quarters)
             continue
 
         voice_ids = [int(x) for x in (bar_elem.findtext("Voices") or "-1").split()]
         voice_id = voice_ids[0] if voice_ids else -1
         voice_elem = voices_by_id.get(voice_id) if voice_id != -1 else None
         if voice_elem is None:
-            record_bar(time_sec, time_sec + fallback_bar_sec, 0)
-            time_sec += fallback_bar_sec
+            record_bar(time_sec, at(bar_quarters), 0)
+            time_sec = at(bar_quarters)
             continue
 
         beat_ids = [int(x) for x in (voice_elem.findtext("Beats") or "").split()]
-        cursor = time_sec
+        q_cursor = 0.0
         notes_before = len(notes_out)
         for beat_id in beat_ids:
             beat_elem = beats_by_id.get(beat_id)
@@ -633,7 +661,8 @@ def parse_song(gp_path: Path) -> dict:
             rhythm_ref_elem = beat_elem.find("Rhythm")
             rhythm_id = int(rhythm_ref_elem.get("ref")) if rhythm_ref_elem is not None else None
             rhythm_elem = rhythms_by_id.get(rhythm_id) if rhythm_id is not None else None
-            dur_sec = _compute_duration_quarters(rhythm_elem) * sec_per_quarter
+            dur_q = _compute_duration_quarters(rhythm_elem)
+            cursor, beat_end = at(q_cursor), at(q_cursor + dur_q)
 
             notes_elem = beat_elem.find("Notes")
             note_ids = [int(x) for x in notes_elem.text.split()] if notes_elem is not None and notes_elem.text else []
@@ -657,17 +686,19 @@ def parse_song(gp_path: Path) -> dict:
                 is_tie_dest = tie_elem is not None and tie_elem.get("destination") == "true"
 
                 if is_tie_dest and string_num in open_notes_by_string:
-                    open_notes_by_string[string_num]["end"] = round(cursor + dur_sec, 4)
+                    open_notes_by_string[string_num]["end"] = round(beat_end, 4)
                 else:
-                    new_note = {"start": round(cursor, 4), "end": round(cursor + dur_sec, 4), "midi": midi_num,
+                    new_note = {"start": round(cursor, 4), "end": round(beat_end, 4), "midi": midi_num,
                                 "string": string_num, "fret": fret_num}
                     notes_out.append(new_note)
                     open_notes_by_string[string_num] = new_note
+                    if first_note_bpm is None and sync_points:
+                        first_note_bpm = segment_at(q_cursor)[2]
 
-            cursor += dur_sec
+            q_cursor += dur_q
 
-        record_bar(time_sec, cursor, len(notes_out) - notes_before)
-        time_sec = cursor
+        record_bar(time_sec, at(q_cursor), len(notes_out) - notes_before)
+        time_sec = at(q_cursor)
 
     notes_out.sort(key=lambda n: n["start"])
     for n in notes_out:
@@ -685,7 +716,8 @@ def parse_song(gp_path: Path) -> dict:
         "notes": notes_out,
         "bars": bars_out,
         "warnings": warnings,
-        "initial_tempo_bpm": (bpm_for_playback_idx_synced(0, 0) if sync_points else tempo_events[0][1]),
+        "initial_tempo_bpm": ((first_note_bpm or sync_points[0][3]) if sync_points
+                              else tempo_events[0][1]),
         "synced_to_audio": bool(sync_points),
         "sync_point_count": len(sync_points),
     }
