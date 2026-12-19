@@ -179,6 +179,34 @@ def _is_percussion(track_elem) -> bool:
     return any(w in name for w in ("drum", "percussion", "cymbal"))
 
 
+def _articulation_midi(track_elem) -> list[int | None]:
+    """A drum kit's articulation index -> MIDI note (OutputMidiNumber).
+
+    Notes in tabs converted from older formats name the drum sound only by
+    <InstrumentArticulation> (with the MIDI number also in Fret), and carry no
+    Midi property."""
+    if track_elem is None:
+        return []
+    out: list[int | None] = []
+    for art in track_elem.findall("InstrumentSet/Elements/Element/Articulations/Articulation"):
+        txt = (art.findtext("OutputMidiNumber") or "").strip()
+        out.append(int(txt) if txt.isdigit() else None)
+    return out
+
+
+def _note_midi(note_elem, drum_midi) -> int | None:
+    midi_elem = note_elem.find(".//Property[@name='Midi']/Number")
+    if midi_elem is not None and midi_elem.text:
+        return int(midi_elem.text)
+    if drum_midi is None:          # pitched track: Midi is required
+        return None
+    art = (note_elem.findtext("InstrumentArticulation") or "").strip()
+    if art.isdigit() and int(art) < len(drum_midi) and drum_midi[int(art)] is not None:
+        return drum_midi[int(art)]
+    fret = note_elem.findtext(".//Property[@name='Fret']/Fret")
+    return int(fret) if fret and fret.strip().isdigit() else None
+
+
 def read_score(gp_path: Path | str) -> Score:
     """Parse `gp_path` into a Score at authored timing. Raises GpParseError."""
     gp_path = Path(gp_path)
@@ -218,6 +246,11 @@ def read_score(gp_path: Path | str) -> Score:
         for pos, tid in enumerate(track_order)
         if tid in track_elems
     ]
+    drum_midi_by_track = {
+        pos: _articulation_midi(track_elems.get(tid))
+        for pos, tid in enumerate(track_order)
+        if tid in track_elems and _is_percussion(track_elems.get(tid))
+    }
 
     backing = root.find("BackingTrack")
     try:
@@ -300,6 +333,7 @@ def read_score(gp_path: Path | str) -> Score:
                     voice_elem, beats_by_id, notes_by_id, rhythms_by_id,
                     start=time_sec, sec_per_quarter=sec_per_quarter,
                     track_idx=track.track_idx, out=notes_out,
+                    drum_midi=drum_midi_by_track.get(track.track_idx),
                 )
 
         time_sec += bar_sec
@@ -323,7 +357,7 @@ def read_score(gp_path: Path | str) -> Score:
 
 
 def _lay_out_voice(voice_elem, beats_by_id, notes_by_id, rhythms_by_id,
-                   start, sec_per_quarter, track_idx, out):
+                   start, sec_per_quarter, track_idx, out, drum_midi=None):
     cursor = start
     open_by_string: dict = {}
     for beat_id in (int(x) for x in (voice_elem.findtext("Beats") or "").split()):
@@ -342,14 +376,16 @@ def _lay_out_voice(voice_elem, beats_by_id, notes_by_id, rhythms_by_id,
             note_elem = notes_by_id.get(note_id)
             if note_elem is None:
                 continue
-            midi_elem = note_elem.find(".//Property[@name='Midi']/Number")
-            if midi_elem is None or not midi_elem.text:
+            midi_num = _note_midi(note_elem, drum_midi)
+            if midi_num is None:
                 continue
-            midi_num = int(midi_elem.text)
 
             string_elem = note_elem.find(".//Property[@name='String']/String")
-            string_num = (int(string_elem.text)
-                          if string_elem is not None and string_elem.text else None)
+            try:   # drum notes can carry a fractional String ("1.5")
+                string_num = (float(string_elem.text)
+                              if string_elem is not None and string_elem.text else None)
+            except ValueError:
+                string_num = None
 
             tie_elem = note_elem.find("Tie")
             if (tie_elem is not None and tie_elem.get("destination") == "true"
