@@ -193,3 +193,19 @@ def test_note_count_overrides_order_only_past_double():
                     ("Riedel (Drop D)", "electricBass", 40)]) == "Riedel (Drop D)"
     assert _picked([("Bass", "electricBass", 30),
                     ("Acoustic Bass", "acousticBass", 40)]) == "Bass"
+
+
+def test_under_filled_bar_lasts_its_full_length(tmp_path):
+    half = [("Quarter", 28), ("Quarter", 28)]
+    song = parse_song(build_gp(tmp_path / "t.gp", [half, four_quarters(33)]))
+    assert starts(song) == [0.0, 0.5, 2.0, 2.5, 3.0, 3.5]
+    assert song["bars"][0]["end"] == 1.0 and song["bars"][1]["start"] == 2.0
+
+
+def test_pickup_bar_is_as_short_as_its_content(tmp_path):
+    path = build_gp(tmp_path / "t.gp", [[("Quarter", 28)], four_quarters(33)])
+    with zipfile.ZipFile(path) as z:
+        gpif = z.read("Content/score.gpif").decode()
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Content/score.gpif", gpif.replace("<MasterTrack>", "<MasterTrack><Anacrusis/>"))
+    assert starts(parse_song(path)) == [0.0, 0.5, 1.0, 1.5, 2.0]

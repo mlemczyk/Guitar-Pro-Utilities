@@ -488,6 +488,7 @@ def parse_song(gp_path: Path) -> dict:
     master_track = root.find("MasterTrack")
     if master_track is None:
         raise GpParseError("no MasterTrack element")
+    has_pickup = master_track.find("Anacrusis") is not None
     track_order = [int(x) for x in (master_track.findtext("Tracks") or "").split()]
     if track_id not in track_order:
         raise GpParseError("bass track id missing from MasterTrack track order")
@@ -698,7 +699,12 @@ def parse_song(gp_path: Path) -> dict:
             q_cursor += dur_q
 
         record_bar(time_sec, at(q_cursor), len(notes_out) - notes_before)
-        time_sec = at(q_cursor)
+        # An under-filled bar still lasts its full time signature: Guitar Pro does
+        # not start the next bar early (its own ModifiedTempo counts full bars).
+        # `end` above stays where the written beats stop. Only a pickup bar
+        # (<Anacrusis/>, the first bar) really is as short as its content.
+        pickup = playback_idx == 0 and has_pickup
+        time_sec = at(q_cursor if pickup else max(q_cursor, bar_quarters))
 
     notes_out.sort(key=lambda n: n["start"])
     for n in notes_out:
